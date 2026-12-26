@@ -1,5 +1,8 @@
 package com.docframe.gallery.domain.model
 
+import androidx.compose.runtime.Immutable
+
+@Immutable
 data class ExportProgress(
     val completed: Int = 0,
     val total: Int = 0,

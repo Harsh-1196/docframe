@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,19 +64,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.crossfade
 import coil3.size.Size
 import com.docframe.gallery.data.image.SafPhotoThumbnail
 import com.docframe.gallery.data.saf.SafConstants
@@ -84,6 +90,16 @@ import com.docframe.gallery.domain.model.PhotoSource
 import com.docframe.gallery.domain.model.SaveStatusFilter
 import com.docframe.gallery.domain.model.SourceFilter
 import com.docframe.gallery.ui.viewmodel.GalleryViewModel
+import kotlinx.coroutines.flow.distinctUntilChanged
+
+private val TileShape = RoundedCornerShape(8.dp)
+private val BadgeShape = RoundedCornerShape(5.dp)
+private val SavedOverlayColor = Color(0xFF1E6A63)
+private val BadgeOverlayColor = Color.Black.copy(alpha = 0.62f)
+private val UnselectedCheckBgColor = Color.Black.copy(alpha = 0.45f)
+private const val PREFETCH_AHEAD_COUNT = 24
+private const val PREFETCH_BEHIND_COUNT = 9
+private const val TILE_MAX_PX = 256
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -387,7 +403,77 @@ fun GalleryScreen(
                     }
                 )
             } else {
+                val gridState = rememberLazyGridState()
+                val imageLoader = remember(context) { SingletonImageLoader.get(context) }
+                val configuration = LocalConfiguration.current
+                val density = LocalDensity.current
+                val tilePx = remember(configuration.screenWidthDp, density) {
+                    val cols = (configuration.screenWidthDp / 112).coerceAtLeast(3)
+                    val approxPx = with(density) { (configuration.screenWidthDp.dp / cols).roundToPx() }
+                    approxPx.coerceIn(144, TILE_MAX_PX)
+                }
+
+                // Proactive lookahead prefetcher so upcoming rows are hot in MemoryCache before scroll
+                LaunchedEffect(gridState, state.photos, tilePx) {
+                    val photosSnapshot = state.photos
+                    snapshotFlow {
+                        val visible = gridState.layoutInfo.visibleItemsInfo
+                        if (visible.isEmpty()) 0 to -1
+                        else visible.first().index to visible.last().index
+                    }
+                        .distinctUntilChanged()
+                        .collect { (firstVisible, lastVisible) ->
+                            if (lastVisible < 0 || photosSnapshot.isEmpty()) return@collect
+                            val startAhead = (lastVisible + 1).coerceAtLeast(0)
+                            val endAhead = (lastVisible + PREFETCH_AHEAD_COUNT).coerceAtMost(photosSnapshot.lastIndex)
+                            for (i in startAhead..endAhead) {
+                                val p = photosSnapshot[i]
+                                val key = SafPhotoThumbnail.cacheKeyFor(p.documentId, p.lastModified)
+                                val prefetchRequest = ImageRequest.Builder(context)
+                                    .data(
+                                        SafPhotoThumbnail(
+                                            documentUri = p.documentUri,
+                                            documentId = p.documentId,
+                                            lastModified = p.lastModified,
+                                            supportsThumbnail = p.supportsThumbnail,
+                                            mimeType = p.mimeType
+                                        )
+                                    )
+                                    .memoryCacheKey(key)
+                                    .diskCacheKey(key)
+                                    .size(Size(tilePx, tilePx))
+                                    .crossfade(false)
+                                    .build()
+                                imageLoader.enqueue(prefetchRequest)
+                            }
+
+                            val startBehind = (firstVisible - PREFETCH_BEHIND_COUNT).coerceAtLeast(0)
+                            val endBehind = (firstVisible - 1).coerceAtMost(photosSnapshot.lastIndex)
+                            for (i in startBehind..endBehind) {
+                                val p = photosSnapshot[i]
+                                val key = SafPhotoThumbnail.cacheKeyFor(p.documentId, p.lastModified)
+                                val prefetchRequest = ImageRequest.Builder(context)
+                                    .data(
+                                        SafPhotoThumbnail(
+                                            documentUri = p.documentUri,
+                                            documentId = p.documentId,
+                                            lastModified = p.lastModified,
+                                            supportsThumbnail = p.supportsThumbnail,
+                                            mimeType = p.mimeType
+                                        )
+                                    )
+                                    .memoryCacheKey(key)
+                                    .diskCacheKey(key)
+                                    .size(Size(tilePx, tilePx))
+                                    .crossfade(false)
+                                    .build()
+                                imageLoader.enqueue(prefetchRequest)
+                            }
+                        }
+                }
+
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Adaptive(minSize = 112.dp),
                     contentPadding = PaddingValues(
                         start = 8.dp,
@@ -404,20 +490,26 @@ fun GalleryScreen(
                         key = { _, photo -> photo.stableKey },
                         contentType = { _, _ -> "photo_tile" }
                     ) { index, photo ->
-                        PhotoGridTile(
-                            photo = photo,
-                            isSelected = photo.stableKey in state.selectedKeys,
-                            isMultiSelectActive = state.isMultiSelectActive,
-                            onClick = {
+                        val isSelected = photo.stableKey in state.selectedKeys
+                        val onTileClick = remember(photo.stableKey, index, state.isMultiSelectActive) {
+                            {
                                 if (state.isMultiSelectActive) {
                                     viewModel.toggleSelection(photo.stableKey)
                                 } else {
                                     onOpenPhoto(index)
                                 }
-                            },
-                            onLongClick = {
-                                viewModel.toggleSelection(photo.stableKey)
                             }
+                        }
+                        val onTileLongClick = remember(photo.stableKey) {
+                            { viewModel.toggleSelection(photo.stableKey) }
+                        }
+                        PhotoGridTile(
+                            photo = photo,
+                            tilePx = tilePx,
+                            isSelected = isSelected,
+                            isMultiSelectActive = state.isMultiSelectActive,
+                            onClick = onTileClick,
+                            onLongClick = onTileLongClick
                         )
                     }
                 }
@@ -430,13 +522,17 @@ fun GalleryScreen(
 @Composable
 private fun PhotoGridTile(
     photo: DocumentPhoto,
+    tilePx: Int,
     isSelected: Boolean,
     isMultiSelectActive: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val request = remember(photo.documentUri, photo.lastModified, photo.supportsThumbnail) {
+    val thumbKey = remember(photo.documentId, photo.lastModified) {
+        SafPhotoThumbnail.cacheKeyFor(photo.documentId, photo.lastModified)
+    }
+    val request = remember(photo.documentUri, thumbKey, photo.supportsThumbnail, tilePx) {
         ImageRequest.Builder(context)
             .data(
                 SafPhotoThumbnail(
@@ -447,24 +543,24 @@ private fun PhotoGridTile(
                     mimeType = photo.mimeType
                 )
             )
-            // Force exact downsampled thumbnail dimensions for 1,000+ photo smoothness
-            .size(Size(360, 360))
+            .memoryCacheKey(thumbKey)
+            .diskCacheKey(thumbKey)
+            .size(Size(tilePx, tilePx))
+            .crossfade(false)
             .build()
     }
-
-    val shape = RoundedCornerShape(8.dp)
 
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(shape)
+            .clip(TileShape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .then(
                 if (isSelected) {
                     Modifier.border(
                         width = 3.dp,
                         color = MaterialTheme.colorScheme.primary,
-                        shape = shape
+                        shape = TileShape
                     )
                 } else {
                     Modifier
@@ -490,20 +586,19 @@ private fun PhotoGridTile(
             )
         }
 
-        // Source pill badge (top-left) for Business / Sample clarity
+        // Lightweight badge Box (avoids nested Surface/LocalContentColor overhead per tile)
         if (photo.source != PhotoSource.STANDARD) {
-            Surface(
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(5.dp),
-                shape = RoundedCornerShape(5.dp),
-                color = Color.Black.copy(alpha = 0.62f)
+                    .padding(5.dp)
+                    .background(BadgeOverlayColor, BadgeShape)
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
             ) {
                 Text(
                     text = if (photo.source == PhotoSource.BUSINESS) "BIZ" else "DEMO",
                     style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
-                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                    color = Color.White
                 )
             }
         }
@@ -516,7 +611,7 @@ private fun PhotoGridTile(
                     .padding(5.dp)
                     .size(20.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.tertiary),
+                    .background(SavedOverlayColor),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -538,7 +633,7 @@ private fun PhotoGridTile(
                     .clip(CircleShape)
                     .background(
                         if (isSelected) MaterialTheme.colorScheme.primary
-                        else Color.Black.copy(alpha = 0.45f)
+                        else UnselectedCheckBgColor
                     )
                     .border(1.5.dp, Color.White, CircleShape),
                 contentAlignment = Alignment.Center

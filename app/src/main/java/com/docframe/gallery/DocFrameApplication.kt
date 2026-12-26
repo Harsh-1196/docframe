@@ -27,16 +27,17 @@ class DocFrameApplication : Application(), SingletonImageLoader.Factory {
     override fun newImageLoader(context: Context): ImageLoader {
         val cacheDir = context.cacheDir.resolve(PhotoRepository.THUMB_CACHE_DIR_NAME)
         return ImageLoader.Builder(context)
-            .crossfade(160)
+            // Instantaneous appearance with zero alpha-blend overdraw while scrolling
+            .crossfade(false)
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizePercent(context, percent = 0.25)
+                    .maxSizePercent(context, percent = 0.30)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.toOkioPath())
-                    .maxSizeBytes(256L * 1024L * 1024L) // 256 MB persistent thumbnail cache
+                    .maxSizeBytes(300L * 1024L * 1024L) // 300 MB persistent thumbnail cache
                     .build()
             }
             .components {

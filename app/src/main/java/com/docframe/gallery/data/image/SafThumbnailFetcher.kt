@@ -9,6 +9,7 @@ import android.graphics.Matrix
 import android.graphics.Point
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.provider.DocumentsContract
 import androidx.exifinterface.media.ExifInterface
 import coil3.ImageLoader
@@ -23,20 +24,32 @@ import coil3.fetch.SourceFetchResult
 import coil3.request.Options
 import coil3.size.pxOrElse
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import kotlin.coroutines.coroutineContext
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * High-performance Coil 3 [Fetcher] for SAF document photos:
- * 1. Serves instantly from Coil's persistent [DiskCache] on cache hits.
- * 2. Tries [DocumentsContract.getDocumentThumbnail] when `FLAG_SUPPORTS_THUMBNAIL` is set.
- * 3. Falls back to downsampled `ImageDecoder` (API 28+) or 2-pass `BitmapFactory` + EXIF
- *    rotation (API 24–27), capped at `MAX_THUMB_PX`.
- * 4. Persists the resulting JPEG thumbnail atomically to [DiskCache].
+ * High-performance, jank-free Coil 3 [Fetcher] for SAF document photos:
+ * - Tier 0: Instant persistent [DiskCache] lookup outside the decode throttle.
+ * - Tier 1: Embedded JPEG EXIF thumbnail (~2–4ms even for 15MB originals).
+ * - Tier 2: In-process downsampled `ImageDecoder` (API 28+) or 2-pass `BitmapFactory` (API 24–27).
+ * - Tier 3: SAF provider thumbnail fallback with wired [CancellationSignal].
+ * - Strict concurrency limit (3 parallel decodes) so UI & RenderThread never starve.
+ * - Non-blocking async disk cache write after promoting bitmaps to GPU `HARDWARE` memory.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class SafThumbnailFetcher(
     private val context: Context,
     private val data: SafPhotoThumbnail,
@@ -47,79 +60,195 @@ class SafThumbnailFetcher(
     private val contentResolver: ContentResolver = context.contentResolver
 
     companion object {
-        private const val DEFAULT_THUMB_PX = 360
-        private const val MAX_THUMB_PX = 420
-        private const val JPEG_QUALITY = 82
+        private const val DEFAULT_THUMB_PX = 256
+        private const val MAX_THUMB_PX = 288
+        private const val MIN_ACCEPTABLE_EXIF_THUMB_PX = 120
+        private const val JPEG_QUALITY = 80
+
+        // Cap simultaneous SAF file opens & decodes so rapid flings never choke IO/CPU
+        private val decodeDispatcher = Dispatchers.IO.limitedParallelism(3)
+
+        // Persist JPEG thumbnails off the critical rendering path
+        private val diskWriteScope = CoroutineScope(
+            SupervisorJob() + Dispatchers.IO.limitedParallelism(2)
+        )
     }
 
-    override suspend fun fetch(): FetchResult = withContext(Dispatchers.IO) {
+    override suspend fun fetch(): FetchResult {
         val diskCache = imageLoader.diskCache
         val cacheKey = data.cacheKey
 
-        // 1. Check persistent disk cache first
+        // Tier 0: Check persistent disk cache first (outside the decode semaphore)
         if (diskCache != null) {
-            val snapshot = diskCache.openSnapshot(cacheKey)
-            if (snapshot != null) {
-                try {
-                    val fileSystem = diskCache.fileSystem
-                    val source = ImageSource(
-                        file = snapshot.data,
-                        fileSystem = fileSystem,
-                        diskCacheKey = cacheKey,
-                        closeable = snapshot
-                    )
-                    return@withContext SourceFetchResult(
-                        source = source,
-                        mimeType = "image/jpeg",
-                        dataSource = DataSource.DISK
-                    )
-                } catch (t: Throwable) {
-                    runCatching { snapshot.close() }
-                    if (t is CancellationException) throw t
-                }
+            val cached = withContext(Dispatchers.IO) {
+                readFromDiskCache(diskCache, cacheKey)
             }
+            if (cached != null) return cached
         }
 
-        val targetWidth = options.size.width.pxOrElse { DEFAULT_THUMB_PX }
-            .coerceIn(128, MAX_THUMB_PX)
-        val targetHeight = options.size.height.pxOrElse { DEFAULT_THUMB_PX }
-            .coerceIn(128, MAX_THUMB_PX)
+        // Throttle SAF opens & image decoding to keep scrolling locked at 60/120fps
+        return withContext(decodeDispatcher) {
+            coroutineContext.ensureActive()
 
-        val uri = Uri.parse(data.documentUri)
+            val targetWidth = options.size.width.pxOrElse { DEFAULT_THUMB_PX }
+                .coerceIn(128, MAX_THUMB_PX)
+            val targetHeight = options.size.height.pxOrElse { DEFAULT_THUMB_PX }
+                .coerceIn(128, MAX_THUMB_PX)
+            val targetMax = max(targetWidth, targetHeight)
 
-        // 2. Try fast SAF provider thumbnail when supported
-        var bitmap: Bitmap? = null
-        if (data.supportsThumbnail && uri.scheme.equals("content", ignoreCase = true)) {
-            bitmap = try {
-                DocumentsContract.getDocumentThumbnail(
-                    contentResolver,
-                    uri,
-                    Point(targetWidth, targetHeight),
-                    null
-                )
-            } catch (_: SecurityException) {
-                throw SecurityException("Folder permission revoked for ${data.documentUri}")
-            } catch (_: Throwable) {
+            val uri = Uri.parse(data.documentUri)
+
+            // Tier 1: Fast embedded JPEG EXIF thumbnail
+            var bitmap: Bitmap? = if (data.mimeType.equals("image/jpeg", ignoreCase = true)) {
+                decodeEmbeddedExifThumbnail(uri, targetMax)
+            } else {
                 null
             }
-        }
 
-        // 3. Fallback: memory-safe downsampled decode
-        if (bitmap == null) {
-            bitmap = decodeDownsampled(uri, targetWidth, targetHeight)
+            coroutineContext.ensureActive()
+
+            // Tier 2: In-process downsampled decode (avoids slow Binder IPC bitmap copies)
+            if (bitmap == null) {
+                bitmap = decodeDownsampled(uri, targetWidth, targetHeight)
+            }
+
+            coroutineContext.ensureActive()
+
+            // Tier 3: SAF provider thumbnail fallback with CancellationSignal wired to coroutine Job
+            if (bitmap == null && data.supportsThumbnail && uri.scheme.equals("content", ignoreCase = true)) {
+                bitmap = fetchProviderThumbnail(uri, targetWidth, targetHeight)
+            }
+
+            val rawDecoded = bitmap
                 ?: throw IOException("Failed to decode thumbnail for ${data.documentUri}")
-        }
 
-        // 4. Write compressed thumbnail into Coil's disk cache atomically
-        if (diskCache != null) {
-            writeToDiskCache(diskCache, cacheKey, bitmap)
-        }
+            // Mandatory guard: never store oversized OEM thumbnails in memory or disk cache
+            val sizedBitmap = scaleDownIfNeeded(rawDecoded, targetMax)
 
-        ImageFetchResult(
-            image = bitmap.asImage(),
-            isSampled = true,
-            dataSource = DataSource.DISK
-        )
+            // Promote to GPU HARDWARE bitmap immediately & write disk cache asynchronously
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                sizedBitmap.config != Bitmap.Config.HARDWARE
+            ) {
+                val gpuBitmap = runCatching {
+                    sizedBitmap.copy(Bitmap.Config.HARDWARE, false)
+                }.getOrNull()
+
+                if (gpuBitmap != null) {
+                    if (diskCache != null) {
+                        diskWriteScope.launch {
+                            try {
+                                writeToDiskCache(diskCache, cacheKey, sizedBitmap)
+                            } finally {
+                                sizedBitmap.recycle()
+                            }
+                        }
+                    } else {
+                        sizedBitmap.recycle()
+                    }
+                    return@withContext ImageFetchResult(
+                        image = gpuBitmap.asImage(),
+                        isSampled = true,
+                        dataSource = DataSource.DISK
+                    )
+                }
+            }
+
+            if (diskCache != null) {
+                val copyForDisk = if (sizedBitmap.config != Bitmap.Config.HARDWARE) {
+                    runCatching { sizedBitmap.copy(sizedBitmap.config ?: Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                } else {
+                    null
+                }
+                if (copyForDisk != null) {
+                    diskWriteScope.launch {
+                        try {
+                            writeToDiskCache(diskCache, cacheKey, copyForDisk)
+                        } finally {
+                            copyForDisk.recycle()
+                        }
+                    }
+                }
+            }
+
+            ImageFetchResult(
+                image = sizedBitmap.asImage(),
+                isSampled = true,
+                dataSource = DataSource.DISK
+            )
+        }
+    }
+
+    private fun readFromDiskCache(diskCache: DiskCache, cacheKey: String): SourceFetchResult? {
+        val snapshot = diskCache.openSnapshot(cacheKey) ?: return null
+        return try {
+            val source = ImageSource(
+                file = snapshot.data,
+                fileSystem = diskCache.fileSystem,
+                diskCacheKey = cacheKey,
+                closeable = snapshot
+            )
+            SourceFetchResult(
+                source = source,
+                mimeType = "image/jpeg",
+                dataSource = DataSource.DISK
+            )
+        } catch (t: Throwable) {
+            runCatching { snapshot.close() }
+            if (t is CancellationException) throw t
+            null
+        }
+    }
+
+    private fun decodeEmbeddedExifThumbnail(uri: Uri, targetMax: Int): Bitmap? {
+        return try {
+            val exif = openStream(uri)?.use { stream -> ExifInterface(stream) } ?: return null
+            val bytes = exif.thumbnailBytes ?: return null
+            if (bytes.isEmpty()) return null
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (min(bounds.outWidth, bounds.outHeight) < MIN_ACCEPTABLE_EXIF_THUMB_PX) {
+                return null
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, targetMax, targetMax)
+            }
+            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+            applyRotationIfNeeded(raw, exif.rotationDegrees)
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private suspend fun fetchProviderThumbnail(
+        uri: Uri,
+        targetWidth: Int,
+        targetHeight: Int
+    ): Bitmap? {
+        val signal = CancellationSignal()
+        val jobHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) signal.cancel()
+        }
+        return try {
+            DocumentsContract.getDocumentThumbnail(
+                contentResolver,
+                uri,
+                Point(targetWidth, targetHeight),
+                signal
+            )
+        } catch (_: SecurityException) {
+            throw SecurityException("Folder permission revoked for ${data.documentUri}")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        } finally {
+            jobHandle?.dispose()
+        }
     }
 
     private fun decodeDownsampled(uri: Uri, targetWidth: Int, targetHeight: Int): Bitmap? {
@@ -134,8 +263,9 @@ class SafThumbnailFetcher(
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                     val srcW = info.size.width.coerceAtLeast(1)
                     val srcH = info.size.height.coerceAtLeast(1)
-                    val sample = calculateInSampleSize(srcW, srcH, targetWidth, targetHeight)
-                    decoder.setTargetSampleSize(sample)
+                    val (outW, outH) = computeFitDimensions(srcW, srcH, max(targetWidth, targetHeight))
+                    decoder.setTargetSize(outW, outH)
+                    decoder.memorySizePolicy = ImageDecoder.MEMORY_POLICY_LOW_RAM
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.isMutableRequired = false
                 }
@@ -171,32 +301,49 @@ class SafThumbnailFetcher(
         } ?: return null
 
         val rotationDegrees = readExifRotationDegrees(uri)
-        if (rotationDegrees == 0) return rawBitmap
+        return applyRotationIfNeeded(rawBitmap, rotationDegrees)
+    }
 
+    private fun applyRotationIfNeeded(bitmap: Bitmap, rotationDegrees: Int): Bitmap {
+        if (rotationDegrees == 0) return bitmap
         return try {
             val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
             val rotated = Bitmap.createBitmap(
-                rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true
+                bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
             )
-            if (rotated !== rawBitmap) rawBitmap.recycle()
+            if (rotated !== bitmap) bitmap.recycle()
             rotated
         } catch (_: Throwable) {
-            rawBitmap
+            bitmap
         }
+    }
+
+    private fun scaleDownIfNeeded(bitmap: Bitmap, maxDim: Int): Bitmap {
+        val currentMax = max(bitmap.width, bitmap.height)
+        if (currentMax <= maxDim) return bitmap
+        val (outW, outH) = computeFitDimensions(bitmap.width, bitmap.height, maxDim)
+        return try {
+            val scaled = Bitmap.createScaledBitmap(bitmap, outW, outH, true)
+            if (scaled !== bitmap) bitmap.recycle()
+            scaled
+        } catch (_: Throwable) {
+            bitmap
+        }
+    }
+
+    private fun computeFitDimensions(srcW: Int, srcH: Int, maxDim: Int): Pair<Int, Int> {
+        val longest = max(srcW, srcH)
+        if (longest <= maxDim) return srcW.coerceAtLeast(1) to srcH.coerceAtLeast(1)
+        val scale = maxDim.toFloat() / longest.toFloat()
+        val outW = (srcW * scale).roundToInt().coerceAtLeast(1)
+        val outH = (srcH * scale).roundToInt().coerceAtLeast(1)
+        return outW to outH
     }
 
     private fun readExifRotationDegrees(uri: Uri): Int {
         return try {
             openStream(uri)?.use { stream ->
-                when (ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                    else -> 0
-                }
+                ExifInterface(stream).rotationDegrees
             } ?: 0
         } catch (_: Throwable) {
             0
@@ -231,7 +378,6 @@ class SafThumbnailFetcher(
         var committed = false
         try {
             diskCache.fileSystem.write(editor.data) {
-                // Compress directly via Okio BufferedSink.outputStream()
                 val out = outputStream()
                 bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
                 out.flush()

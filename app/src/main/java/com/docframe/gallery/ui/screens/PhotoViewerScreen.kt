@@ -63,9 +63,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
+import coil3.request.crossfade
 import coil3.size.Size
+import com.docframe.gallery.data.image.SafPhotoThumbnail
 import com.docframe.gallery.domain.model.DocumentPhoto
 import com.docframe.gallery.ui.components.SharePhotoHelper
 import com.docframe.gallery.ui.viewmodel.GalleryViewModel
@@ -136,8 +140,27 @@ fun PhotoViewerScreen(
     val currentPhoto = photos[pagerState.currentPage.coerceIn(0, photos.lastIndex)]
     var currentPageZoomed by remember { mutableStateOf(false) }
 
-    LaunchedEffect(pagerState.currentPage) {
+    LaunchedEffect(pagerState.currentPage, photos) {
         currentPageZoomed = false
+        val imageLoader = SingletonImageLoader.get(context)
+        val adjacent = listOf(pagerState.currentPage - 1, pagerState.currentPage + 1)
+        for (idx in adjacent) {
+            val neighbor = photos.getOrNull(idx) ?: continue
+            val parsed = Uri.parse(neighbor.documentUri)
+            val data: Any = if (parsed.scheme.equals("file", ignoreCase = true)) {
+                File(parsed.path ?: neighbor.documentUri)
+            } else {
+                parsed
+            }
+            val thumbKey = SafPhotoThumbnail.cacheKeyFor(neighbor.documentId, neighbor.lastModified)
+            val req = ImageRequest.Builder(context)
+                .data(data)
+                .placeholderMemoryCacheKey(MemoryCache.Key(thumbKey))
+                .size(Size(2048, 2048))
+                .crossfade(false)
+                .build()
+            imageLoader.enqueue(req)
+        }
     }
 
     Scaffold(
@@ -311,10 +334,17 @@ private fun ZoomablePhotoPage(
         }
     }
 
-    val imageRequest = remember(modelData) {
+    val thumbCacheKey = remember(photo.documentId, photo.lastModified) {
+        MemoryCache.Key(SafPhotoThumbnail.cacheKeyFor(photo.documentId, photo.lastModified))
+    }
+
+    val imageRequest = remember(modelData, thumbCacheKey) {
         ImageRequest.Builder(context)
             .data(modelData)
+            // Instant 0ms thumbnail placeholder while full-res 2048px image decodes
+            .placeholderMemoryCacheKey(thumbCacheKey)
             .size(Size(2048, 2048))
+            .crossfade(false)
             .build()
     }
 

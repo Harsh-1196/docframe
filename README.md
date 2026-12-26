@@ -4,11 +4,11 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.2.21-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25%20Offline%20%7C%20No%20Internet%20Permission-1E6A63)](#privacy--permissions)
-[![Release](https://img.shields.io/badge/Download-APK%20v1.0.0-B5721A)](https://github.com/Harsh-1196/docframe/releases/latest)
+[![Release](https://img.shields.io/badge/Download-APK%20v1.1.0%20(1.6%20MB)-B5721A)](https://github.com/Harsh-1196/docframe/releases/latest)
 
 **DocFrame** is a 100% offline, Play Store–safe Android 16 (API 36) gallery app that automatically surfaces full-resolution images sent as **Documents** in WhatsApp and WhatsApp Business and saves them straight into your phone's main Gallery (`Pictures/DocPhotoGallery`)—zero manual digging, zero duplicates, and zero cloud uploads.
 
-> **Download:** Grab the ready-to-install debug APK from the [Latest GitHub Release](https://github.com/Harsh-1196/docframe/releases/latest) (`DocFrame-debug.apk`).
+> **Download:** Grab the R8-optimized release APK (1.6 MB) from the [Latest GitHub Release](https://github.com/Harsh-1196/docframe/releases/latest) (`DocFrame-release.apk`).
 
 ---
 
@@ -20,10 +20,11 @@
   - **Auto-Save in Background:** Quietly copies new document photos straight into `Pictures/DocPhotoGallery` via `WorkManager` (respecting battery and low-storage constraints).
   - **Quick Save Silent Notification:** Posts a silent alert (*"X new document photos found"*) with a one-tap **Save All** action button—saves in the background without opening the app.
   - **Manual Only:** Browse and save on demand.
-- **Built for 1,000+ Uncompressed Photos:**
-  - Instant cold start from a local **Room** metadata cache, followed by a background diff scan.
+- **Built for 1,000+ Uncompressed Photos (60/120fps Scrolling):**
+  - Instant cold start (~588 ms R8 release) from a local **Room** metadata cache, followed by a background diff scan.
   - Direct `DocumentsContract.buildChildDocumentsUriUsingTree()` 6-column cursor queries (bans slow `DocumentFile` traversal).
-  - Custom **Coil 3** thumbnail fetcher (`DocumentsContract.getDocumentThumbnail()` + downsampled fallback + 256 MB persistent disk cache).
+  - 3-tier **Coil 3** thumbnail pipeline: instant disk-cache lookup → embedded JPEG EXIF thumbnail (~2–4 ms) → in-process downsampled `ImageDecoder`/`BitmapFactory` → SAF provider fallback with `CancellationSignal`, throttled to 3 parallel decodes.
+  - GPU `Bitmap.Config.HARDWARE` promotion with async disk-cache persistence (30% RAM cache / 300 MB disk cache), zero scrolling crossfade overdraw, proactive lookahead prefetching (24 ahead / 9 behind), and instant thumbnail placeholders in the full-screen viewer.
 - **Atomic Exports & Zero Duplicates:** Uses `MediaStore` `IS_PENDING = 1 -> 0` (API 29+) and atomic temp-file rename (API 24–28) so interrupted saves never leave 0-byte ghost files, while Room tracks exported `(documentId, lastModified)` pairs.
 - **Built-in Demo Mode:** Includes 6 procedurally generated on-device sample photos so anyone (including Play Store reviewers) can test every screen and export flow immediately.
 

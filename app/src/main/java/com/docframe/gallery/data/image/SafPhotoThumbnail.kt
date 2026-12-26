@@ -5,9 +5,8 @@ import coil3.request.Options
 
 /**
  * Custom Coil 3 model representing a grid thumbnail for a SAF or demo photo.
- * Ensures the thumbnail fetcher uses [DocumentsContract.getDocumentThumbnail]
- * or downsampled decoding plus persistent disk caching instead of loading
- * full 15MB document originals.
+ * Ensures the thumbnail fetcher uses fast EXIF thumbnails or downsampled decoding
+ * plus persistent disk caching instead of loading full 15MB document originals.
  */
 data class SafPhotoThumbnail(
     val documentUri: String,
@@ -17,7 +16,12 @@ data class SafPhotoThumbnail(
     val mimeType: String
 ) {
     val cacheKey: String
-        get() = "thumb_${documentId}_$lastModified"
+        get() = cacheKeyFor(documentId, lastModified)
+
+    companion object {
+        fun cacheKeyFor(documentId: String, lastModified: Long): String =
+            "thumb_${documentId}_$lastModified"
+    }
 }
 
 class SafPhotoThumbnailKeyer : Keyer<SafPhotoThumbnail> {

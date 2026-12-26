@@ -1,5 +1,8 @@
 package com.docframe.gallery.domain.model
 
+import androidx.compose.runtime.Immutable
+
+@Immutable
 data class DocumentPhoto(
     val documentId: String,
     val source: PhotoSource,
@@ -22,6 +25,7 @@ data class DocumentPhoto(
         get() = ExportKey(documentId = documentId, lastModified = lastModified)
 }
 
+@Immutable
 data class ExportKey(
     val documentId: String,
     val lastModified: Long
