@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.BusinessCenter
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.FolderOpen
@@ -190,7 +189,6 @@ fun OnboardingScreen(
                     )
 
                     val standardConnected = state.folderStates[PhotoSource.STANDARD]?.isConnected == true
-                    val businessConnected = state.folderStates[PhotoSource.BUSINESS]?.isConnected == true
 
                     FolderConnectCard(
                         title = "WhatsApp Documents",
@@ -199,15 +197,6 @@ fun OnboardingScreen(
                         connected = standardConnected,
                         onConnect = { launchPicker(PhotoSource.STANDARD) },
                         onHelp = { guideSource = PhotoSource.STANDARD }
-                    )
-
-                    FolderConnectCard(
-                        title = "WhatsApp Business Documents",
-                        subtitle = if (businessConnected) "Connected (read-only)" else "Business app folder (optional)",
-                        icon = Icons.Outlined.BusinessCenter,
-                        connected = businessConnected,
-                        onConnect = { launchPicker(PhotoSource.BUSINESS) },
-                        onHelp = { guideSource = PhotoSource.BUSINESS }
                     )
 
                     Row(

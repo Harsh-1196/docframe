@@ -30,11 +30,13 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.min
@@ -66,12 +68,15 @@ class SafThumbnailFetcher(
         private const val JPEG_QUALITY = 80
 
         // Cap simultaneous SAF file opens & decodes so rapid flings never choke IO/CPU
-        private val decodeDispatcher = Dispatchers.IO.limitedParallelism(3)
+        private val decodeDispatcher = Dispatchers.IO.limitedParallelism(4)
 
         // Persist JPEG thumbnails off the critical rendering path
         private val diskWriteScope = CoroutineScope(
             SupervisorJob() + Dispatchers.IO.limitedParallelism(2)
         )
+
+        // Prevent duplicate concurrent disk writes for the same cache key
+        private val inFlightDiskWrites: MutableSet<String> = ConcurrentHashMap.newKeySet()
     }
 
     override suspend fun fetch(): FetchResult {
@@ -109,7 +114,9 @@ class SafThumbnailFetcher(
 
             // Tier 2: In-process downsampled decode (avoids slow Binder IPC bitmap copies)
             if (bitmap == null) {
-                bitmap = decodeDownsampled(uri, targetWidth, targetHeight)
+                bitmap = decodeDownsampled(uri, targetWidth, targetHeight) {
+                    coroutineContext.isActive
+                }
             }
 
             coroutineContext.ensureActive()
@@ -134,11 +141,12 @@ class SafThumbnailFetcher(
                 }.getOrNull()
 
                 if (gpuBitmap != null) {
-                    if (diskCache != null) {
+                    if (diskCache != null && inFlightDiskWrites.add(cacheKey)) {
                         diskWriteScope.launch {
                             try {
                                 writeToDiskCache(diskCache, cacheKey, sizedBitmap)
                             } finally {
+                                inFlightDiskWrites.remove(cacheKey)
                                 sizedBitmap.recycle()
                             }
                         }
@@ -153,7 +161,7 @@ class SafThumbnailFetcher(
                 }
             }
 
-            if (diskCache != null) {
+            if (diskCache != null && inFlightDiskWrites.add(cacheKey)) {
                 val copyForDisk = if (sizedBitmap.config != Bitmap.Config.HARDWARE) {
                     runCatching { sizedBitmap.copy(sizedBitmap.config ?: Bitmap.Config.ARGB_8888, false) }.getOrNull()
                 } else {
@@ -164,9 +172,12 @@ class SafThumbnailFetcher(
                         try {
                             writeToDiskCache(diskCache, cacheKey, copyForDisk)
                         } finally {
+                            inFlightDiskWrites.remove(cacheKey)
                             copyForDisk.recycle()
                         }
                     }
+                } else {
+                    inFlightDiskWrites.remove(cacheKey)
                 }
             }
 
@@ -181,6 +192,11 @@ class SafThumbnailFetcher(
     private fun readFromDiskCache(diskCache: DiskCache, cacheKey: String): SourceFetchResult? {
         val snapshot = diskCache.openSnapshot(cacheKey) ?: return null
         return try {
+            val size = diskCache.fileSystem.metadataOrNull(snapshot.data)?.size ?: 0L
+            if (size <= 0L) {
+                runCatching { snapshot.close() }
+                return null
+            }
             val source = ImageSource(
                 file = snapshot.data,
                 fileSystem = diskCache.fileSystem,
@@ -199,9 +215,27 @@ class SafThumbnailFetcher(
         }
     }
 
+    private fun openExifInterface(uri: Uri): ExifInterface? {
+        return try {
+            if (uri.scheme.equals("file", ignoreCase = true)) {
+                val path = uri.path ?: return null
+                ExifInterface(File(path))
+            } else {
+                // Seekable file descriptor avoids multi-MB sequential pipe reads on SAF URIs
+                contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    ExifInterface(pfd.fileDescriptor)
+                }
+            }
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun decodeEmbeddedExifThumbnail(uri: Uri, targetMax: Int): Bitmap? {
         return try {
-            val exif = openStream(uri)?.use { stream -> ExifInterface(stream) } ?: return null
+            val exif = openExifInterface(uri) ?: return null
             val bytes = exif.thumbnailBytes ?: return null
             if (bytes.isEmpty()) return null
 
@@ -251,7 +285,12 @@ class SafThumbnailFetcher(
         }
     }
 
-    private fun decodeDownsampled(uri: Uri, targetWidth: Int, targetHeight: Int): Bitmap? {
+    private fun decodeDownsampled(
+        uri: Uri,
+        targetWidth: Int,
+        targetHeight: Int,
+        isCoroutineActive: () -> Boolean
+    ): Bitmap? {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 val source = if (uri.scheme.equals("file", ignoreCase = true)) {
@@ -261,6 +300,7 @@ class SafThumbnailFetcher(
                     ImageDecoder.createSource(contentResolver, uri)
                 }
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    if (!isCoroutineActive()) throw CancellationException("Thumbnail request cancelled")
                     val srcW = info.size.width.coerceAtLeast(1)
                     val srcH = info.size.height.coerceAtLeast(1)
                     val (outW, outH) = computeFitDimensions(srcW, srcH, max(targetWidth, targetHeight))
@@ -269,6 +309,8 @@ class SafThumbnailFetcher(
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.isMutableRequired = false
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: SecurityException) {
                 throw e
             } catch (_: Throwable) {
@@ -342,9 +384,7 @@ class SafThumbnailFetcher(
 
     private fun readExifRotationDegrees(uri: Uri): Int {
         return try {
-            openStream(uri)?.use { stream ->
-                ExifInterface(stream).rotationDegrees
-            } ?: 0
+            openExifInterface(uri)?.rotationDegrees ?: 0
         } catch (_: Throwable) {
             0
         }
@@ -377,13 +417,16 @@ class SafThumbnailFetcher(
         val editor = diskCache.openEditor(key) ?: return
         var committed = false
         try {
+            var compressed = false
             diskCache.fileSystem.write(editor.data) {
                 val out = outputStream()
-                bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                compressed = bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
                 out.flush()
             }
-            editor.commit()
-            committed = true
+            if (compressed) {
+                editor.commit()
+                committed = true
+            }
         } catch (_: Throwable) {
             // Non-fatal: cache write failure should not block rendering
         } finally {

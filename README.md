@@ -4,7 +4,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.2.21-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25%20Offline%20%7C%20No%20Internet%20Permission-1E6A63)](#privacy--permissions)
-[![Release](https://img.shields.io/badge/Download-APK%20v1.1.0%20(1.6%20MB)-B5721A)](https://github.com/Harsh-1196/docframe/releases/latest)
+[![Release](https://img.shields.io/badge/Download-APK%20v1.1.1%20(1.6%20MB)-B5721A)](https://github.com/Harsh-1196/docframe/releases/latest)
 
 **DocFrame** is a 100% offline, Play Store–safe Android 16 (API 36) gallery app that automatically surfaces full-resolution images sent as **Documents** in WhatsApp and WhatsApp Business and saves them straight into your phone's main Gallery (`Pictures/DocPhotoGallery`)—zero manual digging, zero duplicates, and zero cloud uploads.
 

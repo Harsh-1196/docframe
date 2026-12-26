@@ -80,6 +80,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
+import coil3.memory.MemoryCache
+import coil3.request.Disposable
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.size.Size
@@ -90,6 +92,8 @@ import com.docframe.gallery.domain.model.PhotoSource
 import com.docframe.gallery.domain.model.SaveStatusFilter
 import com.docframe.gallery.domain.model.SourceFilter
 import com.docframe.gallery.ui.viewmodel.GalleryViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 private val TileShape = RoundedCornerShape(8.dp)
@@ -97,8 +101,8 @@ private val BadgeShape = RoundedCornerShape(5.dp)
 private val SavedOverlayColor = Color(0xFF1E6A63)
 private val BadgeOverlayColor = Color.Black.copy(alpha = 0.62f)
 private val UnselectedCheckBgColor = Color.Black.copy(alpha = 0.45f)
-private const val PREFETCH_AHEAD_COUNT = 24
-private const val PREFETCH_BEHIND_COUNT = 9
+private const val PREFETCH_AHEAD_COUNT = 12
+private const val PREFETCH_IDLE_DELAY_MS = 150L
 private const val TILE_MAX_PX = 256
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -373,19 +377,31 @@ fun GalleryScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        SourceFilter.entries.forEach { filter ->
-                            FilterChip(
-                                selected = state.sourceFilter == filter,
-                                onClick = { viewModel.setSourceFilter(filter) },
-                                label = { Text(filter.label) }
-                            )
+                    val showSourceFilters =
+                        state.folderStates[PhotoSource.BUSINESS]?.isConnected == true ||
+                            state.allPhotos.any { it.source == PhotoSource.BUSINESS }
+
+                    LaunchedEffect(showSourceFilters) {
+                        if (!showSourceFilters && state.sourceFilter != SourceFilter.ALL) {
+                            viewModel.setSourceFilter(SourceFilter.ALL)
+                        }
+                    }
+
+                    if (showSourceFilters) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SourceFilter.entries.forEach { filter ->
+                                FilterChip(
+                                    selected = state.sourceFilter == filter,
+                                    onClick = { viewModel.setSourceFilter(filter) },
+                                    label = { Text(filter.label) }
+                                )
+                            }
                         }
                     }
                 }
@@ -413,63 +429,64 @@ fun GalleryScreen(
                     approxPx.coerceIn(144, TILE_MAX_PX)
                 }
 
-                // Proactive lookahead prefetcher so upcoming rows are hot in MemoryCache before scroll
+                // Scroll-aware cancellable prefetcher:
+                // Never competes with visible tiles during active scrolling; cancels stale prefetches immediately.
                 LaunchedEffect(gridState, state.photos, tilePx) {
                     val photosSnapshot = state.photos
-                    snapshotFlow {
-                        val visible = gridState.layoutInfo.visibleItemsInfo
-                        if (visible.isEmpty()) 0 to -1
-                        else visible.first().index to visible.last().index
-                    }
-                        .distinctUntilChanged()
-                        .collect { (firstVisible, lastVisible) ->
-                            if (lastVisible < 0 || photosSnapshot.isEmpty()) return@collect
-                            val startAhead = (lastVisible + 1).coerceAtLeast(0)
-                            val endAhead = (lastVisible + PREFETCH_AHEAD_COUNT).coerceAtMost(photosSnapshot.lastIndex)
-                            for (i in startAhead..endAhead) {
-                                val p = photosSnapshot[i]
-                                val key = SafPhotoThumbnail.cacheKeyFor(p.documentId, p.lastModified)
-                                val prefetchRequest = ImageRequest.Builder(context)
-                                    .data(
-                                        SafPhotoThumbnail(
-                                            documentUri = p.documentUri,
-                                            documentId = p.documentId,
-                                            lastModified = p.lastModified,
-                                            supportsThumbnail = p.supportsThumbnail,
-                                            mimeType = p.mimeType
-                                        )
-                                    )
-                                    .memoryCacheKey(key)
-                                    .diskCacheKey(key)
-                                    .size(Size(tilePx, tilePx))
-                                    .crossfade(false)
-                                    .build()
-                                imageLoader.enqueue(prefetchRequest)
-                            }
-
-                            val startBehind = (firstVisible - PREFETCH_BEHIND_COUNT).coerceAtLeast(0)
-                            val endBehind = (firstVisible - 1).coerceAtMost(photosSnapshot.lastIndex)
-                            for (i in startBehind..endBehind) {
-                                val p = photosSnapshot[i]
-                                val key = SafPhotoThumbnail.cacheKeyFor(p.documentId, p.lastModified)
-                                val prefetchRequest = ImageRequest.Builder(context)
-                                    .data(
-                                        SafPhotoThumbnail(
-                                            documentUri = p.documentUri,
-                                            documentId = p.documentId,
-                                            lastModified = p.lastModified,
-                                            supportsThumbnail = p.supportsThumbnail,
-                                            mimeType = p.mimeType
-                                        )
-                                    )
-                                    .memoryCacheKey(key)
-                                    .diskCacheKey(key)
-                                    .size(Size(tilePx, tilePx))
-                                    .crossfade(false)
-                                    .build()
-                                imageLoader.enqueue(prefetchRequest)
-                            }
+                    val activePrefetches = mutableListOf<Disposable>()
+                    try {
+                        snapshotFlow {
+                            val visible = gridState.layoutInfo.visibleItemsInfo
+                            val range = if (visible.isEmpty()) 0 to -1
+                            else visible.first().index to visible.last().index
+                            gridState.isScrollInProgress to range
                         }
+                            .distinctUntilChanged()
+                            .collectLatest { (isScrolling, range) ->
+                                // Cancel any stale off-screen prefetches immediately
+                                activePrefetches.forEach { it.dispose() }
+                                activePrefetches.clear()
+
+                                val lastVisible = range.second
+                                if (isScrolling || lastVisible < 0 || photosSnapshot.isEmpty()) {
+                                    return@collectLatest
+                                }
+
+                                // Wait briefly until scrolling has truly settled
+                                delay(PREFETCH_IDLE_DELAY_MS)
+
+                                val memCache = imageLoader.memoryCache
+                                val startAhead = (lastVisible + 1).coerceAtLeast(0)
+                                val endAhead = (lastVisible + PREFETCH_AHEAD_COUNT)
+                                    .coerceAtMost(photosSnapshot.lastIndex)
+
+                                for (i in startAhead..endAhead) {
+                                    val p = photosSnapshot[i]
+                                    val key = SafPhotoThumbnail.cacheKeyFor(p.documentId, p.lastModified)
+                                    if (memCache?.get(MemoryCache.Key(key)) != null) continue
+
+                                    val prefetchRequest = ImageRequest.Builder(context)
+                                        .data(
+                                            SafPhotoThumbnail(
+                                                documentUri = p.documentUri,
+                                                documentId = p.documentId,
+                                                lastModified = p.lastModified,
+                                                supportsThumbnail = p.supportsThumbnail,
+                                                mimeType = p.mimeType
+                                            )
+                                        )
+                                        .memoryCacheKey(key)
+                                        .diskCacheKey(key)
+                                        .size(Size(tilePx, tilePx))
+                                        .crossfade(false)
+                                        .build()
+                                    activePrefetches.add(imageLoader.enqueue(prefetchRequest))
+                                }
+                            }
+                    } finally {
+                        activePrefetches.forEach { it.dispose() }
+                        activePrefetches.clear()
+                    }
                 }
 
                 LazyVerticalGrid(
