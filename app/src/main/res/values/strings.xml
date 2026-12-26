@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DocFrame</string>
+    <string name="app_tagline">Offline Document Photo Gallery</string>
+    <string name="disclaimer_short">Not affiliated with WhatsApp or Meta. All processing runs 100% offline on your device.</string>
+    <string name="notification_channel_quick_save_name">Quick Save alerts</string>
+    <string name="notification_channel_quick_save_desc">Silent notifications when new document photos are ready to save to your Gallery.</string>
+    <string name="notification_channel_export_status_name">Export status</string>
+    <string name="notification_channel_export_status_desc">Silent progress and completion updates when saving document photos.</string>
+    <string name="notification_action_save_all">Save All</string>
+</resources>

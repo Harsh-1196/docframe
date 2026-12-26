@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Document frame outer card -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,26 L62,26 L74,38 L74,78 C74,80.2 72.2,82 70,82 L34,82 C31.8,82 30,80.2 30,78 L30,30 C30,27.8 31.8,26 34,26 Z" />
+    <!-- Folded corner accent -->
+    <path
+        android:fillColor="#D9E1F2"
+        android:pathData="M62,26 L62,38 L74,38 Z" />
+    <!-- Inner photo viewfinder window -->
+    <path
+        android:fillColor="#1B2A4A"
+        android:pathData="M37,46 C37,44.9 37.9,44 39,44 L65,44 C66.1,44 67,44.9 67,46 L67,69 C67,70.1 66.1,71 65,71 L39,71 C37.9,71 37,70.1 37,69 Z" />
+    <!-- Mountain ridge silhouette inside viewfinder -->
+    <path
+        android:fillColor="#F0B45A"
+        android:pathData="M39,69 L48,55 L55,63 L59,58 L65,69 Z" />
+    <!-- Warm amber sun dot -->
+    <path
+        android:fillColor="#F6C87A"
+        android:pathData="M59,50 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+    <!-- Corner viewfinder brackets -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M33,76 L71,76"
+        android:strokeWidth="2.5"
+        android:strokeColor="#C8D3EA"
+        android:strokeLineCap="round" />
+</vector>
